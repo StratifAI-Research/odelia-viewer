@@ -23,7 +23,8 @@ N/A
 
 ### Changed
 
-N/A
+- The DICOM uploader explains skipped files and upload failures, flags storage warnings,
+  and lets users retry transient failures or cancel uploads (#148).
 
 ### Deprecated
 
