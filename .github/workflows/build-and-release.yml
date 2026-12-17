@@ -5,7 +5,8 @@ name: Build and release
 # Hub. A push to main that changes VERSION_ODELIA is a release: it uploads the
 # image as sha-<commit>, tags it X.Y.Z and latest, and gives the commit the
 # vX.Y.Z git tag and a GitHub Release. There is no release button -- merging the
-# version bump is the release, so the PR approval is the gate.
+# version bump is the release, so the PR approval is the gate. The version tags
+# and the GitHub Release also wait for the tests to pass on the release commit.
 #
 # The odelia-viewer-platform repository runs the same workflow for its images.
 
@@ -160,10 +161,19 @@ jobs:
           cache-from: type=gha,scope=odelia-viewer
           cache-to: type=gha,mode=${{ github.event_name == 'pull_request' && 'min' || 'max' }},scope=odelia-viewer
 
+  # The Tests workflow (tests.yml), run again on the release commit, alongside
+  # the build: Jest, including the verification evidence tests. The platform
+  # counts this viewer version's evidence tests, so a release must not ship if
+  # one fails.
+  tests:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    uses: ./.github/workflows/tests.yml
+
   # Gives this commit's image its version tag and moves `latest` to it.
   # Nothing is rebuilt: a release ships exactly the image this run built.
   publish:
-    needs: [version, build]
+    needs: [version, build, tests]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     environment: release

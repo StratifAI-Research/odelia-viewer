@@ -129,8 +129,10 @@ every `main` commit to catch breakage, but uploads only releases: when a commit 
 `VERSION_ODELIA`, it uploads the image as `stratifai/odelia-viewer:sha-<commit>`, tags
 that same image `2.3.1` and `latest`, then creates the `v2.3.1` git tag and the GitHub
 Release, whose text is that changelog section without its N/A headings, once the image
-exists. Installed viewers tell users about new platform releases, not viewer releases:
-sites install the platform, which pins the viewer (see
+exists. The version tags and the GitHub Release wait for the tests (the Tests workflow,
+run again on that commit): if they fail, the image stays `sha-<commit>` only. Installed
+viewers tell users about new platform releases, not viewer releases: sites install the
+platform, which pins the viewer (see
 [`viewer-updates`](custom/extension/viewer-updates/README.md)). The pull request check
 fails if the version is already released or older than the latest release, or if its
 changelog section is missing, not directly below an `[Unreleased]` that says N/A
