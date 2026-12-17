@@ -103,6 +103,177 @@ async function renderPanel(svc = services()) {
   return { ...utils, svc };
 }
 
+// --- Helpers for the tests that feedback goes to the AI result on screen ---
+
+// A fake aiResultsService that behaves like the real one: each study has its
+// own selected result, and selecting another one announces it to subscribers.
+// `studies` maps a study UID to its results by display set UID; the first
+// result of each study starts selected.
+function switchingServices(studies: Record<string, Record<string, any>>) {
+  const selected: Record<string, string> = {};
+  for (const [study, results] of Object.entries(studies)) {
+    selected[study] = Object.keys(results)[0];
+  }
+  const listeners = new Set<() => void>();
+  return services({
+    aiResultsService: {
+      subscribe: jest.fn((_event, callback) => {
+        listeners.add(callback);
+        return { unsubscribe: jest.fn(() => listeners.delete(callback)) };
+      }),
+      getAIResultMetadata: jest.fn(study =>
+        Object.entries(studies[study] ?? {}).map(([uid, result]) => ({
+          displaySetInstanceUID: uid,
+          modelName: result.modelInfo.name,
+          isSelected: uid === selected[study],
+        }))
+      ),
+      getSelectedAIResult: jest.fn(study => studies[study]?.[selected[study]] ?? null),
+      getAIResultByDisplaySet: jest.fn((study, uid) => studies[study]?.[uid] ?? null),
+      setSelectedAIResult: jest.fn((study, uid) => {
+        if (selected[study] !== uid) {
+          selected[study] = uid;
+          listeners.forEach(listener => listener());
+        }
+      }),
+    },
+  });
+}
+
+// A result that differs from CURRENT by `change`, and whose predictions differ
+// visibly from CURRENT's on both sides.
+function otherResult(change: object) {
+  return {
+    ...CURRENT,
+    classifications: [
+      { side: 'Left', result: 'Malignant', confidence: 77.0 },
+      { side: 'Right', result: 'Benign', confidence: 64.0 },
+    ],
+    ...change,
+  };
+}
+
+// How the feedback service identifies a result.
+const keyOf = (study: string, result: any) =>
+  [study, result.modelInfo.name, result.modelInfo.algorithmVersion, result.resultTs].join('|');
+
+const respond = (body: unknown, status = 200) => ({
+  ok: status < 300,
+  status,
+  json: async () => body,
+  text: async () => '',
+});
+
+// A fake feedback service. GET /feedback returns the feedback `stored` for the
+// result asked about (by keyOf); POST /feedback/submit answers 201. Requests for
+// which `hold` is true (given keyOf the result, or 'submit') wait until the test
+// calls release().
+function feedbackServer({
+  stored = {},
+  hold = () => false,
+}: { stored?: Record<string, object[]>; hold?: (request: string) => boolean } = {}) {
+  const waiting: Array<() => void> = [];
+  const fetchMock = jest.fn((url: string) => {
+    let request = 'submit';
+    let response = respond({}, 201);
+    if (!String(url).includes('/feedback/submit')) {
+      const q = new URLSearchParams(String(url).split('?')[1]);
+      request = ['study_uid', 'model_name', 'model_version', 'result_ts']
+        .map(name => q.get(name))
+        .join('|');
+      response = respond({ users: stored[request] ?? [] });
+    }
+    if (hold(request)) {
+      return new Promise(resolve => waiting.push(() => resolve(response)));
+    }
+    return Promise.resolve(response);
+  });
+  (global as any).fetch = fetchMock;
+  const release = () =>
+    act(async () => {
+      waiting.splice(0).forEach(answer => answer());
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+  return { fetchMock, release };
+}
+
+// The bodies of all feedback submitted.
+function submitted(fetchMock: jest.Mock) {
+  return fetchMock.mock.calls
+    .filter(c => String(c[0]).includes('/feedback/submit'))
+    .map(c => JSON.parse(c[1].body));
+}
+
+// What the panel shows of the result on screen: its identity and predictions.
+function onScreen() {
+  const value = (label: string) =>
+    screen.getByText(label).parentElement!.textContent!.replace(label, '').trim();
+  const prediction = (side: string) =>
+    screen
+      .getByText(`${side} Breast`)
+      .parentElement!.textContent!.match(/AI Prediction: ([^%]*%)/)![1];
+  return {
+    model_name: value('Model:'),
+    model_version: value('Version:'),
+    result_ts: value('Result time:'),
+    left: prediction('Left'),
+    right: prediction('Right'),
+  };
+}
+
+const shownAs = (result: any) => ({
+  model_name: result.modelInfo.name,
+  model_version: result.modelInfo.algorithmVersion,
+  result_ts: result.resultTs,
+  left:
+    result.classifications[0].result + ' ' + result.classifications[0].confidence.toFixed(1) + '%',
+  right:
+    result.classifications[1].result + ' ' + result.classifications[1].confidence.toFixed(1) + '%',
+});
+
+// The verdicts chosen in the form, e.g. ['Agree', 'Disagree'].
+const chosenVerdicts = () =>
+  (screen.getAllByRole('radio') as HTMLInputElement[]).filter(r => r.checked).map(r => r.value);
+
+async function selectResult(uid: string) {
+  await act(async () => {
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: uid } });
+  });
+}
+
+async function submitVerdicts(left: string, right: string) {
+  fireEvent.click(screen.getAllByDisplayValue(left)[0]);
+  fireEvent.click(screen.getAllByDisplayValue(right)[1]);
+  await act(async () => {
+    fireEvent.click(screen.getByText('Submit Feedback'));
+  });
+}
+
+// Shows CURRENT, switches to `second`, submits, and expects the feedback to carry
+// the identity of `second`, which the panel shows with its own predictions.
+async function expectFeedbackForTheResultOnScreen(second: any) {
+  mockAuthReturn = [{ user: { profile: { sub: 'rad-7' } } }];
+  const { fetchMock } = feedbackServer();
+  await renderPanel(switchingServices({ 'study-1': { 'sr-1': CURRENT, 'sr-2': second } }));
+  expect(onScreen()).toEqual(shownAs(CURRENT));
+
+  await selectResult('sr-2');
+  expect(onScreen()).toEqual(shownAs(second));
+  await submitVerdicts('Agree', 'Disagree');
+
+  expect(submitted(fetchMock)).toEqual([
+    {
+      study_uid: 'study-1',
+      model_name: second.modelInfo.name,
+      model_version: second.modelInfo.algorithmVersion,
+      result_ts: second.resultTs,
+      user_id: 'rad-7',
+      verdict_L: 1,
+      verdict_R: -1,
+    },
+  ]);
+}
+
 describe('FeedbackPanel', () => {
   it('shows the name prompt when no user identity is resolvable', async () => {
     await renderPanel();
@@ -191,7 +362,7 @@ describe('FeedbackPanel', () => {
     expect(submit().disabled).toBe(false);
   });
 
-  it('submits a valid payload on 201 and shows a success notification', async () => {
+  it('submits a valid payload on 201 and shows a success notification [VER-042.4]', async () => {
     mockAuthReturn = [{ user: { profile: { sub: 'rad-7' } } }];
     const svc = services();
     const fetchMock = jest
@@ -240,6 +411,7 @@ describe('FeedbackPanel', () => {
       study_uid: 'study-1',
       model_name: 'BreastNet',
       model_version: '1.2.0',
+      result_ts: '2024-03-15T10:00:00Z',
       user_id: 'rad-7',
       verdict_L: 1, // Agree
       verdict_R: -1, // Disagree
@@ -348,28 +520,134 @@ describe('FeedbackPanel', () => {
     expect(screen.getByText('Edit Feedback')).toBeTruthy();
   });
 
-  // --- feedback status must not race result selection ---
+  // --- VER-042.4: feedback goes to the AI result on screen (HAZ-043) ---
+  //
+  // These tests use a fake aiResultsService that behaves like the real one:
+  // selecting a result announces it, and the panel then reads the new result.
+  // Each switch changes one identity value only, and the new result's
+  // predictions differ visibly, so a panel that showed one result but sent or
+  // kept feedback for another would fail.
 
-  it('resets the verdicts synchronously when the selected AI result changes', async () => {
-    mockAuthReturn = [{ user: { profile: { sub: 'u1' } } }];
-    const svc = services();
-    await renderPanel(svc);
+  it('sends feedback for the result on screen after switching to another model [VER-042.4]', async () => {
+    await expectFeedbackForTheResultOnScreen(
+      otherResult({ modelInfo: { name: 'DenseNet', algorithmVersion: '1.2.0' } })
+    );
+  });
 
-    // Choose a verdict on both sides for the current result.
+  it('sends feedback for the result on screen after switching to another model version [VER-042.4]', async () => {
+    await expectFeedbackForTheResultOnScreen(
+      otherResult({ modelInfo: { name: 'BreastNet', algorithmVersion: '1.3.0' } })
+    );
+  });
+
+  it('sends feedback for the result on screen after switching to another processing run [VER-042.4]', async () => {
+    await expectFeedbackForTheResultOnScreen(otherResult({ resultTs: '2024-03-16T08:30:00Z' }));
+  });
+
+  it('sends feedback for the result on screen after switching to another study [VER-042.4]', async () => {
+    mockAuthReturn = [{ user: { profile: { sub: 'rad-7' } } }];
+    // The same model, version and result time, in another study.
+    const sameRunElsewhere = otherResult({});
+    const { fetchMock } = feedbackServer();
+    const { rerender } = await renderPanel(
+      switchingServices({ 'study-1': { 'sr-1': CURRENT }, 'study-2': { 'sr-3': sameRunElsewhere } })
+    );
+    fireEvent.click(screen.getAllByDisplayValue('Agree')[0]);
+    fireEvent.click(screen.getAllByDisplayValue('Agree')[1]);
+
+    mockImageViewerReturn = { StudyInstanceUIDs: ['study-2'] };
+    await act(async () => {
+      rerender(<FeedbackPanel />);
+    });
+    expect(onScreen()).toEqual(shownAs(sameRunElsewhere));
+    expect(chosenVerdicts()).toEqual([]);
+    await submitVerdicts('Disagree', 'Unsure');
+
+    expect(submitted(fetchMock)).toEqual([
+      {
+        study_uid: 'study-2',
+        model_name: 'BreastNet',
+        model_version: '1.2.0',
+        result_ts: '2024-03-15T10:00:00Z',
+        user_id: 'rad-7',
+        verdict_L: -1,
+        verdict_R: 0,
+      },
+    ]);
+  });
+
+  it('clears the chosen verdicts when another result is selected [VER-042.4]', async () => {
+    mockAuthReturn = [{ user: { profile: { sub: 'rad-7' } } }];
+    const second = otherResult({ resultTs: '2024-03-16T08:30:00Z' });
+    feedbackServer();
+    await renderPanel(switchingServices({ 'study-1': { 'sr-1': CURRENT, 'sr-2': second } }));
     fireEvent.click(screen.getAllByDisplayValue('Agree')[0]);
     fireEvent.click(screen.getAllByDisplayValue('Agree')[1]);
     expect((screen.getByText('Submit Feedback') as HTMLButtonElement).disabled).toBe(false);
 
-    // Switch to a different AI result.
-    const select = screen.getByRole('combobox') as HTMLSelectElement;
-    await act(async () => {
-      fireEvent.change(select, { target: { value: 'sr-2' } });
-    });
+    await selectResult('sr-2');
 
-    // The previous result's verdicts must not linger on the new one.
-    const agrees = screen.getAllByDisplayValue('Agree') as HTMLInputElement[];
-    expect(agrees.every(r => !r.checked)).toBe(true);
+    expect(onScreen()).toEqual(shownAs(second));
+    expect(chosenVerdicts()).toEqual([]);
     expect((screen.getByText('Submit Feedback') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('does not carry submitted feedback over to another result [VER-042.4]', async () => {
+    mockAuthReturn = [{ user: { profile: { sub: 'rad-7' } } }];
+    const second = otherResult({ resultTs: '2024-03-16T08:30:00Z' });
+    feedbackServer({
+      stored: { [keyOf('study-1', CURRENT)]: [{ user_id: 'rad-7', verdict_L: 1, verdict_R: -1 }] },
+    });
+    await renderPanel(switchingServices({ 'study-1': { 'sr-1': CURRENT, 'sr-2': second } }));
+    await waitFor(() => expect(screen.getByText('Edit Feedback')).toBeTruthy());
+    expect(chosenVerdicts()).toEqual(['Agree', 'Disagree']);
+
+    await selectResult('sr-2');
+
+    expect(onScreen()).toEqual(shownAs(second));
+    expect(screen.queryByText('Edit Feedback')).toBeNull();
+    expect(chosenVerdicts()).toEqual([]);
+  });
+
+  it('ignores feedback for the previous result that arrives after switching [VER-042.4]', async () => {
+    mockAuthReturn = [{ user: { profile: { sub: 'rad-7' } } }];
+    const second = otherResult({ resultTs: '2024-03-16T08:30:00Z' });
+    const server = feedbackServer({
+      stored: { [keyOf('study-1', CURRENT)]: [{ user_id: 'rad-7', verdict_L: 1, verdict_R: -1 }] },
+      hold: request => request === keyOf('study-1', CURRENT),
+    });
+    await renderPanel(switchingServices({ 'study-1': { 'sr-1': CURRENT, 'sr-2': second } }));
+
+    await selectResult('sr-2');
+    await server.release(); // the reader's feedback on the first result arrives late
+
+    expect(onScreen()).toEqual(shownAs(second));
+    expect(screen.queryByText('Edit Feedback')).toBeNull();
+    expect(chosenVerdicts()).toEqual([]);
+  });
+
+  it('does not mark the next result as submitted when a submit finishes after switching [VER-042.4]', async () => {
+    mockAuthReturn = [{ user: { profile: { sub: 'rad-7' } } }];
+    const second = otherResult({ resultTs: '2024-03-16T08:30:00Z' });
+    const server = feedbackServer({ hold: request => request === 'submit' });
+    await renderPanel(switchingServices({ 'study-1': { 'sr-1': CURRENT, 'sr-2': second } }));
+    await submitVerdicts('Agree', 'Disagree');
+
+    await selectResult('sr-2');
+    await server.release(); // the server confirms the first result's feedback late
+
+    // The feedback went to the result on screen when it was submitted ...
+    expect(submitted(server.fetchMock)).toEqual([
+      expect.objectContaining({
+        model_name: 'BreastNet',
+        model_version: '1.2.0',
+        result_ts: '2024-03-15T10:00:00Z',
+      }),
+    ]);
+    // ... and the result on screen now is still open for its own feedback.
+    expect(onScreen()).toEqual(shownAs(second));
+    expect(screen.queryByText('Edit Feedback')).toBeNull();
+    expect(chosenVerdicts()).toEqual([]);
   });
 
   it('clears a stale submit message when the AI result changes', async () => {

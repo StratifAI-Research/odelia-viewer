@@ -5,12 +5,21 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Build and release runs these tests again on the commit it releases, and tags
+  # no version and creates no GitHub Release unless they pass.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.ref }}
+  # Pull requests cancel their stale runs. Every main commit has a group of its
+  # own, so a later push never cancels the tests of an earlier one. When Build
+  # and release runs this workflow, github.workflow is its name: a release's
+  # tests never wait for, or cancel, the tests that the push itself started.
+  group:
+    tests-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha
+    }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -162,6 +171,28 @@ jobs:
 
           write_and_maybe_fail(summary)
           PYEOF
+
+      # Evidence for verification checks: every test whose title ends with a
+      # check ID, like [VER-042.4], ran and passed, none was skipped, and the ID
+      # exists. The checks, the list of evidence tests and the script are kept
+      # in odelia-viewer-platform (see its verification/README.md), so they are
+      # fetched from there.
+      - name: Fetch the verification items and script
+        if: success() || failure()
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: StratifAI-Research/odelia-viewer-platform
+          path: .verification-items
+          sparse-checkout: |
+            verification
+            .github/scripts
+          fetch-depth: 1
+
+      - name: Verification evidence
+        if: success() || failure()
+        run: >
+          python3 .verification-items/.github/scripts/verification.py check --root . --items
+          .verification-items/verification --results outputs/jest-results.json
 
       - name: Upload artifact (main push only)
         if: github.event_name == 'push'
